@@ -79,196 +79,229 @@ func TestReferenceLogits(t *testing.T) {
 		t.Skip("set OLLAMA_TEST_NEMOCHONK_TINY")
 	}
 	for _, dir := range filepath.SplitList(dirs) {
-		t.Run(filepath.Base(dir), func(t *testing.T) { referenceLogits(t, dir) })
+		t.Run(filepath.Base(dir), func(t *testing.T) { referenceLogits(t, dir, false) })
+		// Every path again, attending a few queries at a time past the top-k.
+		t.Run(filepath.Base(dir)+"/query blocks", func(t *testing.T) { referenceLogits(t, dir, true) })
 	}
 }
 
-func referenceLogits(t *testing.T, dir string) {
-	mlxtest.Run(t, func(t *mlxtest.T) {
-		data, err := os.ReadFile(filepath.Join(dir, "params.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := parseConfig(data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ref struct {
-			IDs       []int32     `json:"ids"`
-			Logits    [][]float32 `json:"logits"`
-			MTPLogits [][]float32 `json:"mtp_logits"`
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, "ref.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(raw, &ref); err != nil {
-			t.Fatal(err)
-		}
+// referenceLogits checks every forward path against the reference. With
+// blocked, sparse attention runs five queries at a time, and long sequences
+// compare with the unblocked full forward.
+func referenceLogits(t *testing.T, dir string, blocked bool) {
+	if blocked {
+		block := sparseQueryBlock
+		t.Cleanup(func() { sparseQueryBlock, forceSparseQueryBlocks = block, false })
+	}
+	// Each fixture runs every path twice; free its arrays when it ends so the
+	// run stays under Metal's buffer count.
+	mlxtest.Run(t, func(t *mlxtest.T) { mlx.Scoped(func() { referenceLogitsScoped(t, dir, blocked) }) })
+}
 
-		tensors := make(map[string]*mlx.Array)
-		for name, arr := range mlx.Load(filepath.Join(dir, "runner.safetensors")) {
-			tensors[name] = arr
-		}
-		m := &Model{cfg: cfg, quant: quantization{tensors: map[string]*model.TensorQuantInfo{}}}
-		for name := range tensors {
-			if filepath.Ext(name) == ".weight_scale" {
-				m.quant.tensors[name[:len(name)-len("_scale")]] = &model.TensorQuantInfo{QuantType: "mxfp4", GroupSize: 32}
-			}
-		}
-		if err := m.LoadWeights(tensors); err != nil {
-			t.Fatal(err)
-		}
+func referenceLogitsScoped(t *mlxtest.T, dir string, blocked bool) {
+	data, err := os.ReadFile(filepath.Join(dir, "params.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ref struct {
+		IDs       []int32     `json:"ids"`
+		Logits    [][]float32 `json:"logits"`
+		MTPLogits [][]float32 `json:"mtp_logits"`
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "ref.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &ref); err != nil {
+		t.Fatal(err)
+	}
 
-		forward := func(ids []int32, offset int, caches []cache.Cache) *mlx.Array {
-			b := &batch.Batch{
-				InputIDs:     mlx.NewArrayInt32(ids, []int32{1, int32(len(ids))}),
-				SeqOffsets:   []int32{int32(offset)},
-				SeqQueryLens: []int32{int32(len(ids))},
-			}
-			var layers []cache.Layer
-			if caches != nil {
-				var err error
-				layers, err = cache.Batch([][]cache.Cache{caches})
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			hidden, _ := m.Forward(b, layers)
-			return m.Unembed(hidden).AsType(mlx.DTypeFloat32)
+	tensors := make(map[string]*mlx.Array)
+	for name, arr := range mlx.Load(filepath.Join(dir, "runner.safetensors")) {
+		tensors[name] = arr
+	}
+	m := &Model{cfg: cfg, quant: quantization{tensors: map[string]*model.TensorQuantInfo{}}}
+	for name := range tensors {
+		if filepath.Ext(name) == ".weight_scale" {
+			m.quant.tensors[name[:len(name)-len("_scale")]] = &model.TensorQuantInfo{QuantType: "mxfp4", GroupSize: 32}
 		}
-		// A long sequence meets near-ties in routing and index selection that
-		// BF16 can flip between paths. A flip may exceed the tolerance at a few
-		// positions but must not change a clear argmax, and the runner's own
-		// full forward is the baseline every other path must reproduce.
-		nearTies := len(ref.IDs) >= int(sortedExpertRows)
-		checkRows := func(name string, got *mlx.Array, rows [][]float32, from int) {
-			mlx.Eval(got)
-			margin := float32(0.1)
-			if nearTies {
-				margin = 0.5
-			}
-			worst, problems, rowWorst, err := compareLogitRows(got.Floats(), rows, from, margin)
+	}
+	if err := m.LoadWeights(tensors); err != nil {
+		t.Fatal(err)
+	}
+
+	forward := func(ids []int32, offset int, caches []cache.Cache) *mlx.Array {
+		b := &batch.Batch{
+			InputIDs:     mlx.NewArrayInt32(ids, []int32{1, int32(len(ids))}),
+			SeqOffsets:   []int32{int32(offset)},
+			SeqQueryLens: []int32{int32(len(ids))},
+		}
+		var layers []cache.Layer
+		if caches != nil {
+			var err error
+			layers, err = cache.Batch([][]cache.Cache{caches})
 			if err != nil {
-				t.Fatalf("%s %s: %v", filepath.Base(dir), name, err)
-			}
-			for _, p := range problems {
-				t.Errorf("%s: %s", name, p)
-			}
-			t.Logf("%s: max |logit diff| %.4f", name, worst)
-			// BF16 error accumulated over the blocks, at logit std ~1.
-			over := 0
-			for _, w := range rowWorst {
-				if w > 0.2 {
-					over++
-				}
-			}
-			// Near-ties may flip at most 5% of positions, and at least one.
-			if !nearTies && over > 0 || nearTies && over > max(1, len(rowWorst)/20) {
-				t.Errorf("%s: %d of %d positions differ by more than 0.2 (max %.4f)", name, over, len(rowWorst), worst)
+				t.Fatal(err)
 			}
 		}
-
-		want := ref.Logits
+		hidden, _ := m.Forward(b, layers)
+		return m.Unembed(hidden).AsType(mlx.DTypeFloat32)
+	}
+	// A long sequence meets near-ties in routing and index selection that
+	// BF16 can flip between paths. A flip may exceed the tolerance at a few
+	// positions but must not change a clear argmax, and the runner's own
+	// full forward is the baseline every other path must reproduce.
+	nearTies := len(ref.IDs) >= int(sortedExpertRows)
+	checkRows := func(name string, got *mlx.Array, rows [][]float32, from int) {
+		mlx.Eval(got)
+		margin := float32(0.1)
 		if nearTies {
-			full := forward(ref.IDs, 0, nil)
-			mlx.Eval(full)
-			values, vocab := full.Floats(), len(ref.Logits[0])
-			if err := matchesReferenceWithNearTies(values, ref.Logits); err != nil {
-				t.Errorf("%s full vs reference: %v", filepath.Base(dir), err)
-			}
-			want = make([][]float32, len(ref.IDs))
-			for i := range want {
-				want[i] = values[i*vocab : (i+1)*vocab]
-			}
-			rows := sortedExpertRows
-			sortedExpertRows = math.MaxInt32
-			checkRows("unsorted experts", forward(ref.IDs, 0, nil), want, 0)
-			sortedExpertRows = rows
+			margin = 0.5
 		}
-		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, want, from) }
-		check("full", forward(ref.IDs, 0, nil), 0)
-
-		// Ranking one query per index block must select the same keys.
-		budget := indexScoreBytes
-		indexScoreBytes = 1
-		check("full, one query per index block", forward(ref.IDs, 0, nil), 0)
-		indexScoreBytes = budget
-
-		// A missing GDP convolution is a load error, not a panic.
-		for name := range tensors {
-			if strings.HasSuffix(name, ".attention.q_conv1d.weight") {
-				broken := maps.Clone(tensors)
-				delete(broken, name)
-				if err := (&Model{cfg: cfg, quant: m.quant}).LoadWeights(broken); err == nil || !strings.Contains(err.Error(), "q_conv1d") {
-					t.Errorf("load without %s: %v", name, err)
-				}
-				break
-			}
-		}
-
-		switch {
-		case cfg.MTP == nil:
-			if m.MTP != nil {
-				t.Error("MTP head loaded for a checkpoint without one")
-			}
-		case cfg.mtpSupported() != nil:
-			if m.MTP != nil || m.SelfDraft() != nil {
-				t.Error("unsupported MTP head loaded")
-			}
-		case m.MTP == nil:
-			t.Fatal("MTP head not loaded")
-		default:
-			referenceMTP(t, m, dir, ref.IDs, ref.MTPLogits, checkRows)
-		}
-
-		// Prefill then decode, split around the indexer's top-k so the first
-		// sparse selection lands in prefill or in decode.
-		topK := cfg.dsaTopK()
-		for _, split := range []int{topK - 1, topK, topK + 1, 8} {
-			if split >= len(ref.IDs) {
-				continue
-			}
-			caches := m.NewCaches()
-			check(fmt.Sprintf("prefill %d", split), forward(ref.IDs[:split], 0, caches), 0)
-			var steps []*mlx.Array
-			for i := split; i < len(ref.IDs); i++ {
-				steps = append(steps, forward(ref.IDs[i:i+1], i, caches))
-			}
-			check(fmt.Sprintf("decode after %d", split), mlx.Concatenate(steps, 1), split)
-			freeCaches(caches)
-		}
-
-		// Prefill in chunks of five, crossing the top-k boundary mid-chunk.
-		caches := m.NewCaches()
-		var chunks []*mlx.Array
-		for i := 0; i < len(ref.IDs); i += 5 {
-			chunks = append(chunks, forward(ref.IDs[i:min(i+5, len(ref.IDs))], i, caches))
-		}
-		check("chunked prefill", mlx.Concatenate(chunks, 1), 0)
-		freeCaches(caches)
-
-		// One decode step for two requests at different positions in one batch.
-		a, b := m.NewCaches(), m.NewCaches()
-		defer freeCaches(a)
-		defer freeCaches(b)
-		at := []int{min(topK-1, len(ref.IDs)-3), len(ref.IDs) - 2}
-		forward(ref.IDs[:at[0]], 0, a)
-		forward(ref.IDs[:at[1]], 0, b)
-		layers, err := cache.Batch([][]cache.Cache{a, b})
+		worst, problems, rowWorst, err := compareLogitRows(got.Floats(), rows, from, margin)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s %s: %v", filepath.Base(dir), name, err)
 		}
+		for _, p := range problems {
+			t.Errorf("%s: %s", name, p)
+		}
+		t.Logf("%s: max |logit diff| %.4f", name, worst)
+		// BF16 error accumulated over the blocks, at logit std ~1.
+		over := 0
+		for _, w := range rowWorst {
+			if w > 0.2 {
+				over++
+			}
+		}
+		// Near-ties may flip at most 5% of positions, and at least one.
+		if !nearTies && over > 0 || nearTies && over > max(1, len(rowWorst)/20) {
+			t.Errorf("%s: %d of %d positions differ by more than 0.2 (max %.4f)", name, over, len(rowWorst), worst)
+		}
+	}
+
+	want := ref.Logits
+	if nearTies {
+		full := forward(ref.IDs, 0, nil)
+		mlx.Eval(full)
+		values, vocab := full.Floats(), len(ref.Logits[0])
+		if err := matchesReferenceWithNearTies(values, ref.Logits); err != nil {
+			t.Errorf("%s full vs reference: %v", filepath.Base(dir), err)
+		}
+		want = make([][]float32, len(ref.IDs))
+		for i := range want {
+			want[i] = values[i*vocab : (i+1)*vocab]
+		}
+		rows := sortedExpertRows
+		sortedExpertRows = math.MaxInt32
+		checkRows("unsorted experts", forward(ref.IDs, 0, nil), want, 0)
+		sortedExpertRows = rows
+	}
+	if blocked {
+		sparseQueryBlock, forceSparseQueryBlocks = 5, true
+	}
+	check := func(name string, got *mlx.Array, from int) { checkRows(name, got, want, from) }
+	check("full", forward(ref.IDs, 0, nil), 0)
+
+	// Ranking one query per index block must select the same keys.
+	budget := indexScoreBytes
+	indexScoreBytes = 1
+	check("full, one query per index block", forward(ref.IDs, 0, nil), 0)
+	indexScoreBytes = budget
+
+	// A missing GDP convolution is a load error, not a panic.
+	for name := range tensors {
+		if strings.HasSuffix(name, ".attention.q_conv1d.weight") {
+			broken := maps.Clone(tensors)
+			delete(broken, name)
+			if err := (&Model{cfg: cfg, quant: m.quant}).LoadWeights(broken); err == nil || !strings.Contains(err.Error(), "q_conv1d") {
+				t.Errorf("load without %s: %v", name, err)
+			}
+			break
+		}
+	}
+
+	switch {
+	case cfg.MTP == nil:
+		if m.MTP != nil {
+			t.Error("MTP head loaded for a checkpoint without one")
+		}
+	case cfg.mtpSupported() != nil:
+		if m.MTP != nil || m.SelfDraft() != nil {
+			t.Error("unsupported MTP head loaded")
+		}
+	case m.MTP == nil:
+		t.Fatal("MTP head not loaded")
+	default:
+		referenceMTP(t, m, dir, ref.IDs, ref.MTPLogits, checkRows)
+	}
+
+	// Prefill then decode, split around the indexer's top-k so the first
+	// sparse selection lands in prefill or in decode.
+	topK := cfg.dsaTopK()
+	for _, split := range []int{topK - 1, topK, topK + 1, 8} {
+		if split >= len(ref.IDs) {
+			continue
+		}
+		caches := m.NewCaches()
+		check(fmt.Sprintf("prefill %d", split), forward(ref.IDs[:split], 0, caches), 0)
+		var steps []*mlx.Array
+		for i := split; i < len(ref.IDs); i++ {
+			steps = append(steps, forward(ref.IDs[i:i+1], i, caches))
+		}
+		check(fmt.Sprintf("decode after %d", split), mlx.Concatenate(steps, 1), split)
+		freeCaches(caches)
+	}
+
+	// Prefill in chunks of five, crossing the top-k boundary mid-chunk.
+	caches := m.NewCaches()
+	var chunks []*mlx.Array
+	for i := 0; i < len(ref.IDs); i += 5 {
+		chunks = append(chunks, forward(ref.IDs[i:min(i+5, len(ref.IDs))], i, caches))
+	}
+	check("chunked prefill", mlx.Concatenate(chunks, 1), 0)
+	freeCaches(caches)
+
+	// One prefill for two requests of different lengths in one padded
+	// batch, both crossing the top-k.
+	if n0, n1 := min(topK+3, len(ref.IDs)), min(topK+1, len(ref.IDs)); n1 < n0 {
+		ids := make([]int32, 2*n0)
+		copy(ids, ref.IDs[:n0])
+		copy(ids[n0:], ref.IDs[:n1])
 		hidden, _ := m.Forward(&batch.Batch{
-			InputIDs:     mlx.NewArrayInt32([]int32{ref.IDs[at[0]], ref.IDs[at[1]]}, []int32{2, 1}),
-			SeqOffsets:   []int32{int32(at[0]), int32(at[1])},
-			SeqQueryLens: []int32{1, 1},
-		}, layers)
+			InputIDs:     mlx.NewArrayInt32(ids, []int32{2, int32(n0)}),
+			SeqOffsets:   []int32{0, 0},
+			SeqQueryLens: []int32{int32(n0), int32(n1)},
+		}, nil)
 		logits := m.Unembed(hidden).AsType(mlx.DTypeFloat32)
-		for row, pos := range at {
-			check("batched decode", mlx.SliceStartStop(logits, []int32{int32(row), 0, 0}, []int32{int32(row) + 1, 1, cfg.VocabSize}), pos)
+		for row, n := range []int{n0, n1} {
+			check("padded batched prefill", mlx.SliceStartStop(logits, []int32{int32(row), 0, 0}, []int32{int32(row) + 1, int32(n), cfg.VocabSize}), 0)
 		}
-	})
+	}
+
+	// One decode step for two requests at different positions in one batch.
+	a, b := m.NewCaches(), m.NewCaches()
+	defer freeCaches(a)
+	defer freeCaches(b)
+	at := []int{min(topK-1, len(ref.IDs)-3), len(ref.IDs) - 2}
+	forward(ref.IDs[:at[0]], 0, a)
+	forward(ref.IDs[:at[1]], 0, b)
+	layers, err := cache.Batch([][]cache.Cache{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, _ := m.Forward(&batch.Batch{
+		InputIDs:     mlx.NewArrayInt32([]int32{ref.IDs[at[0]], ref.IDs[at[1]]}, []int32{2, 1}),
+		SeqOffsets:   []int32{int32(at[0]), int32(at[1])},
+		SeqQueryLens: []int32{1, 1},
+	}, layers)
+	logits := m.Unembed(hidden).AsType(mlx.DTypeFloat32)
+	for row, pos := range at {
+		check("batched decode", mlx.SliceStartStop(logits, []int32{int32(row), 0, 0}, []int32{int32(row) + 1, 1, cfg.VocabSize}), pos)
+	}
 }
 
 func freeCaches(caches []cache.Cache) {

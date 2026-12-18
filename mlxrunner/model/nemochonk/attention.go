@@ -61,32 +61,87 @@ func (a *sparseMQA) attend(b *batch.Batch, q, x *mlx.Array, history *nn.KVHistor
 		}
 		return mlx.Concatenate(outs, b.RowConcatenateAxis(2))
 	}
-	mask := nn.CausalMask()
-	if keys := history.K().Dim(2); a.IndexWK != nil && keys > cfg.dsaTopK() {
-		mask = nn.ArrayMask(a.selection(b, x, history.V(), keys, cfg))
-	}
 	values := history.WithValueWidth(int(cfg.HeadDim))
+	keys := history.K().Dim(2)
+	if a.IndexWK == nil || keys <= cfg.dsaTopK() {
+		return nn.ScaledDotProductAttention(b, q, scale, nn.WithKVHistory(values), nn.WithMask(nn.CausalMask()))
+	}
+	// Past the top-k the mask is a dense [B, 1, L, K] array. Metal's attention
+	// applies it without materializing scores, but on other backends long
+	// prefills would also hold [B, H, L, K] scores, so they attend a block of
+	// queries at a time.
+	ki := a.indexKeys(history.V(), keys, cfg)
+	L := q.Dim(2)
+	if (!forceSparseQueryBlocks && mlx.MetalIsAvailable()) || b.Packed() || L <= sparseQueryBlock {
+		return a.attendSparse(b, q, x, ki, values, scale, cfg)
+	}
+	var outs []*mlx.Array
+	for start := 0; start < L; start += sparseQueryBlock {
+		end := min(start+sparseQueryBlock, L)
+		span := mlx.Slice(start, end)
+		outs = append(outs, a.attendSparse(queryBlock(b, start, end), q.Slice(mlx.Slice(), mlx.Slice(), span, mlx.Slice()),
+			x.Slice(mlx.Slice(), span, mlx.Slice()), ki, values, scale, cfg))
+	}
+	return mlx.Concatenate(outs, 2)
+}
+
+// sparseQueryBlock is how many queries attend at once past the top-k, off
+// Metal; there blocks only slow prefill down. Tests force them on.
+var (
+	sparseQueryBlock       = 128
+	forceSparseQueryBlocks bool
+)
+
+func (a *sparseMQA) attendSparse(b *batch.Batch, q, x, ki *mlx.Array, values *nn.KVHistory, scale float32, cfg *Config) *mlx.Array {
+	mask := nn.ArrayMask(a.selection(b, x, ki, cfg))
 	return nn.ScaledDotProductAttention(b, q, scale, nn.WithKVHistory(values), nn.WithMask(mask))
+}
+
+type queryBlockKey struct{ start, end int }
+
+// queryBlock returns the batch view of queries start..end of every row,
+// memoized so the layers share one view and its mask dispatch.
+func queryBlock(b *batch.Batch, start, end int) *batch.Batch {
+	key := queryBlockKey{start, end}
+	if v, ok := b.Memo.Get(key); ok {
+		return v.(*batch.Batch)
+	}
+	sub := &batch.Batch{
+		InputIDs:     b.InputIDs.Slice(mlx.Slice(), mlx.Slice(start, end)),
+		SeqOffsets:   make([]int32, len(b.SeqOffsets)),
+		SeqQueryLens: make([]int32, len(b.SeqQueryLens)),
+	}
+	for i := range b.SeqOffsets {
+		sub.SeqOffsets[i] = b.SeqOffsets[i] + int32(start)
+		sub.SeqQueryLens[i] = max(0, min(b.SeqQueryLens[i]-int32(start), int32(end-start)))
+	}
+	b.Memo.Put(key, sub)
+	return sub
 }
 
 // indexScoreBytes bounds the FP32 index scores ranked at once.
 var indexScoreBytes = 64 << 20
 
+// indexKeys returns the FP32 index keys [B, Di, K], which sit after the values
+// in the stored rows.
+func (a *sparseMQA) indexKeys(stored *mlx.Array, keys int, cfg *Config) *mlx.Array {
+	B, Di := int32(stored.Dim(0)), cfg.DSA.HeadDim
+	ki := mlx.SliceStartStop(stored, []int32{0, 0, 0, cfg.HeadDim}, []int32{B, 1, int32(keys), cfg.HeadDim + Di})
+	return mlx.Transpose(mlx.Squeeze(ki, 1).AsType(mlx.DTypeFloat32), 0, 2, 1)
+}
+
 // selection returns the additive [B, 1, L, K] mask that keeps, for each query,
 // the causal keys among the indexer's top-k. The index score of key s for a
 // query is sum_h w_h relu(q_h . k_s). Queries are ranked in blocks that bound
 // the FP32 score tensor; the blocks stay in one graph, so the step pipelines.
-func (a *sparseMQA) selection(b *batch.Batch, x, stored *mlx.Array, keys int, cfg *Config) *mlx.Array {
+// ki holds the index keys from indexKeys.
+func (a *sparseMQA) selection(b *batch.Batch, x, ki *mlx.Array, cfg *Config) *mlx.Array {
 	Hi, Di := cfg.DSA.NumHeads, cfg.DSA.HeadDim
-	B, L, K := int32(x.Dim(0)), int32(x.Dim(1)), int32(keys)
+	B, L, K := int32(x.Dim(0)), int32(x.Dim(1)), int32(ki.Dim(2))
 
 	qIn := a.IndexQNorm.Forward(x.AsType(mlx.DTypeFloat32)).AsType(x.DType())
 	qi := mlx.Reshape(a.IndexWQ.Forward(qIn).AsType(mlx.DTypeFloat32), B, L, Hi, Di)
 	w := mlx.MulScalar(a.IndexWeights.Forward(x).AsType(mlx.DTypeFloat32), float32(1/math.Sqrt(float64(Hi*Di))))
-
-	// Index keys sit after the values in the stored rows.
-	ki := mlx.SliceStartStop(stored, []int32{0, 0, 0, cfg.HeadDim}, []int32{B, 1, K, cfg.HeadDim + Di})
-	ki = mlx.Transpose(mlx.Squeeze(ki, 1).AsType(mlx.DTypeFloat32), 0, 2, 1) // [B, Di, K]
 
 	offsets := make([]int32, B)
 	copy(offsets, b.SeqOffsets)
