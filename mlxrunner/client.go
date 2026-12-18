@@ -124,6 +124,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 
 type CompletionRequest struct {
 	Prompt       string
+	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
 	Format       json.RawMessage
 	Options      api.Options
@@ -249,6 +250,7 @@ func jsonString(s string) string {
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
 		Prompt:       req.Prompt,
+		Segments:     req.Segments,
 		Media:        req.Media,
 		Format:       requestGrammar(req),
 		Logprobs:     req.Logprobs,

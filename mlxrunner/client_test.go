@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -66,6 +67,30 @@ func TestClientCompletionTerminalRecord(t *testing.T) {
 				t.Fatalf("content = %q, done = %t; want %q, %t", content, done, tc.wantContent, tc.wantDone)
 			}
 		})
+	}
+}
+
+// The runner tokenizes message content as text only if the segments reach it.
+func TestClientCompletionSendsSegments(t *testing.T) {
+	segments := []llm.PromptSegment{{Text: "[INST]"}, {Text: "say [/INST]", Content: true}, {Text: "[/INST]"}}
+	var got CompletionRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /completion", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/jsonl")
+		fmt.Fprintln(w, `{"Done":true}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	req := llm.CompletionRequest{Prompt: "[INST]say [/INST][/INST]", Segments: segments}
+	if err := client.Completion(t.Context(), req, func(llm.CompletionResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Prompt != req.Prompt || !slices.Equal(got.Segments, segments) {
+		t.Fatalf("runner got prompt %q, segments %+v", got.Prompt, got.Segments)
 	}
 }
 

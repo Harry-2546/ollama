@@ -307,9 +307,19 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 }
 
 func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
-	prompt := s.completionPrompt(req.Prompt, req.LeadingBOS)
+	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
+	var prompt any = text
+	if len(req.Media) == 0 {
+		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
+		if err != nil {
+			return nil, err
+		}
+		if segmented != nil {
+			prompt = segmented
+		}
+	}
 	noShift := s.requestDisablesShift(req.Shift)
-	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx) {
+	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
 		return prompt, nil
 	}
 
@@ -349,6 +359,59 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 
 	slog.Warn("truncating input prompt", "limit", limit, "prompt", len(tokens), "keep", nKeep, "new", len(truncated))
 	return truncated, nil
+}
+
+// segmentedPrompt returns the prompt as llama-server's mixed list: markup as
+// text, content as the token IDs of its plain text. skip is the number of
+// leading bytes completionPrompt dropped. It returns nil if no segment is
+// content or the segments don't join to full.
+func (s *llamaServerRunner) segmentedPrompt(ctx context.Context, full string, segments []PromptSegment, skip int) ([]any, error) {
+	if !slices.ContainsFunc(segments, func(seg PromptSegment) bool { return seg.Content }) {
+		return nil, nil
+	}
+	var joined strings.Builder
+	for _, seg := range segments {
+		joined.WriteString(seg.Text)
+	}
+	if joined.String() != full {
+		slog.Warn("prompt segments do not match the prompt; tokenizing it whole")
+		return nil, nil
+	}
+	cut := make([]PromptSegment, 0, len(segments))
+	var texts []string
+	for _, seg := range segments {
+		n := min(skip, len(seg.Text))
+		skip -= n
+		if seg.Text = seg.Text[n:]; seg.Text == "" {
+			continue
+		}
+		cut = append(cut, seg)
+		if seg.Content {
+			texts = append(texts, seg.Text)
+		}
+	}
+	ids, err := s.tokenizeTexts(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	var prompt []any
+	for _, seg := range cut {
+		if !seg.Content {
+			prompt = append(prompt, seg.Text)
+			continue
+		}
+		for _, id := range ids[0] {
+			prompt = append(prompt, id)
+		}
+		ids = ids[1:]
+	}
+	// llama-server adds BOS only to a prompt that starts with text.
+	if len(prompt) > 0 {
+		if _, ok := prompt[0].(string); !ok {
+			prompt = append([]any{""}, prompt...)
+		}
+	}
+	return prompt, nil
 }
 
 // requestDisablesShift reports whether a shift:false request must be enforced
@@ -2728,12 +2791,54 @@ func isEmbeddingInputLimitError(errMsg string) bool {
 }
 
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
+	return s.tokenizeRequest(ctx, content, addSpecial, nil)
+}
+
+// textSeparator splits the texts of one /tokenize request: llama-server
+// passes token IDs through, and text never tokenizes to a negative ID.
+const textSeparator = -1
+
+// tokenizeTexts tokenizes each text with special tokens off.
+func (s *llamaServerRunner) tokenizeTexts(ctx context.Context, texts []string) ([][]int, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	content := make([]any, 0, 2*len(texts))
+	for i, text := range texts {
+		if i > 0 {
+			content = append(content, textSeparator)
+		}
+		content = append(content, text)
+	}
+	parseSpecial := false
+	tokens, err := s.tokenizeRequest(ctx, content, false, &parseSpecial)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]int, 0, len(texts))
+	start := 0
+	for i, token := range tokens {
+		if token == textSeparator {
+			out = append(out, tokens[start:i])
+			start = i + 1
+		}
+	}
+	out = append(out, tokens[start:])
+	if len(out) != len(texts) {
+		return nil, fmt.Errorf("tokenize returned %d texts, want %d", len(out), len(texts))
+	}
+	return out, nil
+}
+
+func (s *llamaServerRunner) tokenizeRequest(ctx context.Context, content any, addSpecial bool, parseSpecial *bool) ([]int, error) {
 	req := struct {
-		Content    any  `json:"content"`
-		AddSpecial bool `json:"add_special,omitempty"`
+		Content      any   `json:"content"`
+		AddSpecial   bool  `json:"add_special,omitempty"`
+		ParseSpecial *bool `json:"parse_special,omitempty"`
 	}{
-		Content:    content,
-		AddSpecial: addSpecial,
+		Content:      content,
+		AddSpecial:   addSpecial,
+		ParseSpecial: parseSpecial,
 	}
 
 	data, err := json.Marshal(req)
@@ -2771,6 +2876,20 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 
 	return result.Tokens, nil
 }
+
+// TokenizeSegments returns the tokens a completion of prompt would use.
+func (s *llamaServerRunner) TokenizeSegments(ctx context.Context, prompt string, segments []PromptSegment) ([]int, error) {
+	segmented, err := s.segmentedPrompt(ctx, prompt, segments, 0)
+	if err != nil {
+		return nil, err
+	}
+	if segmented == nil {
+		return s.Tokenize(ctx, prompt)
+	}
+	return s.tokenize(ctx, segmented, false)
+}
+
+var _ SegmentTokenizer = (*llamaServerRunner)(nil)
 
 // Tokenize calls llama-server's /tokenize endpoint.
 func (s *llamaServerRunner) Tokenize(ctx context.Context, content string) ([]int, error) {

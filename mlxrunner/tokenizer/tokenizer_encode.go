@@ -88,6 +88,38 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 	return t.encodeParts(t.splitAddedTokens(s), len(s), addBOS)
 }
 
+// Segment is a piece of a prompt to encode. Literal text never matches added
+// tokens.
+type Segment struct {
+	Text    string
+	Literal bool
+}
+
+// EncodeSegments encodes segments as Encode would their concatenation,
+// except that literal text never matches added tokens.
+func (t *Tokenizer) EncodeSegments(segments []Segment, addBOS bool) []int32 {
+	var parts []encodeChunk
+	inputBytes := 0
+	for _, seg := range segments {
+		if seg.Text == "" {
+			continue
+		}
+		inputBytes += len(seg.Text)
+		next := []encodeChunk{{text: t.normalize(seg.Text)}}
+		if !seg.Literal {
+			next = t.splitAddedTokens(seg.Text)
+		}
+		for _, part := range next {
+			if n := len(parts); n > 0 && !part.isSpecial && !parts[n-1].isSpecial {
+				parts[n-1].text += part.text
+				continue
+			}
+			parts = append(parts, part)
+		}
+	}
+	return t.encodeParts(parts, inputBytes, addBOS)
+}
+
 func (t *Tokenizer) splitAddedTokens(s string) []encodeChunk {
 	// Match normalized=false tokens first so normalization cannot change their
 	// identity. Normalized tokens match anywhere in the remaining text, before

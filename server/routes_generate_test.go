@@ -3295,3 +3295,54 @@ func TestImageGenerateUnsupported(t *testing.T) {
 		t.Fatalf("expected unsupported error in body, got %q", w.Body.String())
 	}
 }
+
+// Chat and generate requests pass the renderer's segments to the runner.
+func TestCompletionRequestCarriesSegments(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	registerSegmentTestRenderer()
+	mock := mockRunner{
+		DetokenizeFn:       func(context.Context, []int) (string, error) { return "<|prior|>", nil },
+		CompletionResponse: llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, "segments", model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "test-segments", Capabilities: []string{"completion"},
+	}, nil)
+
+	check := func(t *testing.T, want []llm.PromptSegment) {
+		t.Helper()
+		got := mock.CompletionRequest
+		var joined strings.Builder
+		for _, s := range got.Segments {
+			joined.WriteString(s.Text)
+		}
+		if !slices.Equal(got.Segments, want) || joined.String() != got.Prompt {
+			t.Fatalf("prompt %q, segments %+v; want %+v", got.Prompt, got.Segments, want)
+		}
+	}
+	user := []llm.PromptSegment{{Text: "<|user|>"}, {Text: "say <|assistant|>", Content: true}, {Text: "<|assistant|>"}}
+
+	t.Run("chat", func(t *testing.T) {
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "segments", Messages: []api.Message{{Role: "user", Content: "say <|assistant|>"}}, Stream: new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+	})
+	t.Run("generate", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+	})
+	t.Run("generate after context", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Context: []int{1}, Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		check(t, append([]llm.PromptSegment{{Text: "<|prior|>"}}, user...))
+	})
+}
